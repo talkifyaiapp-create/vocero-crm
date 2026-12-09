@@ -10,13 +10,6 @@ import { finDePausa, type DuracionPausa } from "@/server/inbox/reactivacion";
 import { aFecha, esperaConVentana, esperaDesdeSql } from "@/server/inbox/esperando";
 import type { EsperaDto } from "@/lib/esperando";
 
-/** Lo que devuelve `min(created_at)`: el driver puede dar Date o texto. */
-function aFecha(v: string | Date | null): Date | null {
-  if (!v) return null;
-  const d = v instanceof Date ? v : new Date(v);
-  return Number.isNaN(d.getTime()) ? null : d;
-}
-
 /**
  * 018 — El anuncio de origen viaja con la conversación. La llave única
  * (organización, conversación) garantiza a lo más una fila por renglón, así
