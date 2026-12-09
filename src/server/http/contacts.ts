@@ -1,0 +1,208 @@
+import { conSesion } from "@/server/http/compartido";
+import { desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { z } from "zod";
+import { apiError, parseBody } from "@/lib/api";
+import { getDb, schema } from "@/lib/db";
+import { newId } from "@/lib/db/ids";
+import { scoped } from "@/lib/db/tenant";
+import { normalizeMx } from "@/lib/meta/client";
+import { normalizarOffset, normalizarTamanio } from "@/lib/paginacion";
+import { digitsOnly, normalizeText } from "@/lib/search";
+import { serializeContact } from "@/server/contacts";
+import { createLeadForContact } from "@/server/inbox/lead-activity";
+
+
+/**
+ * Búsqueda tolerante en SQL, espejo de `matchesQuery` del cliente:
+ * - nombre sin acentos ni mayúsculas (`translate`, sin depender de la
+ *   extensión `unaccent`, que exigiría privilegios en la BD);
+ * - teléfono por DÍGITOS, para poder teclearlo como se ve ("+52 555 000…").
+ */
+const UNACCENT_FROM = "áàäâãéèëêíìïîóòöôõúùüûñçÁÀÄÂÃÉÈËÊÍÌÏÎÓÒÖÔÕÚÙÜÛÑÇ";
+const UNACCENT_TO = "aaaaaeeeeiiiiooooouuuuncAAAAAEEEEIIIIOOOOOUUUUNC";
+
+export const GET = conSesion(async (session, req: Request) => {
+  const url = new URL(req.url);
+  const q = url.searchParams.get("q")?.trim();
+  const stage = url.searchParams.get("stage")?.trim();
+  /** 067 — Etiqueta exacta, tal como la devuelve `GET /api/contacts/tags`. */
+  const tag = url.searchParams.get("tag")?.trim();
+  const includeArchived = url.searchParams.get("archived") === "true";
+
+  const db = getDb();
+
+  // Etapa de cada contacto en una consulta aparte: una subconsulta
+  // correlacionada aquí choca con el `id` de `lead` ("column reference id is
+  // ambiguous"), y un join duplicaría contactos con más de un lead.
+  const leadStages = await db
+    .select({
+      contactId: schema.lead.contactId,
+      stageName: schema.pipelineStage.name,
+      priority: schema.lead.priority,
+    })
+    .from(schema.lead)
+    .innerJoin(
+      schema.pipelineStage,
+      eq(schema.pipelineStage.id, schema.lead.stageId)
+    )
+    .where(scoped(schema.lead.organizationId, session.organizationId));
+  const stageByContact = new Map(
+    leadStages.map((r) => [r.contactId, r.stageName])
+  );
+  const priorityByContact = new Map(
+    leadStages.map((r) => [r.contactId, r.priority])
+  );
+
+  const qDigits = q ? digitsOnly(q) : "";
+  // El patrón viaja normalizado igual que la columna, y con los comodines de
+  // LIKE escapados para que un "%" tecleado no liste todo.
+  const qLike = q ? normalizeText(q).replace(/[\\%_]/g, "\\$&") : "";
+  const search =
+    q && q.length > 0
+      ? or(
+          sql`lower(translate(${schema.contact.name}, ${UNACCENT_FROM}, ${UNACCENT_TO}))
+              like ${`%${qLike}%`}`,
+          // Un dígito suelto barrería el directorio entero: mínimo 3.
+          qDigits.length >= 3
+            ? sql`regexp_replace(coalesce(${schema.contact.phone}, ''), '\\D', '', 'g')
+                  like ${`%${qDigits}%`}`
+            : undefined
+        )
+      : undefined;
+
+  // El filtro de etapa se aplica ANTES del límite: si no, un contacto de la
+  // etapa buscada podría quedar fuera por el corte de la página.
+  const stageContactIds = stage
+    ? leadStages.filter((r) => r.stageName === stage).map((r) => r.contactId)
+    : null;
+  if (stageContactIds?.length === 0) {
+    return Response.json({ contacts: [], total: 0, limit: 50, offset: 0 });
+  }
+
+  // 067 — Paginación. Antes había un `limit(200)` fijo: con 2.800 contactos la
+  // lista enseñaba 200 y el resto era inalcanzable, sin decirlo. El tope se
+  // queda (200 por página) para que nadie pida 50.000 de golpe.
+  const limit = normalizarTamanio(url.searchParams.get("limit"));
+  const offset = normalizarOffset(url.searchParams.get("offset"));
+
+  // Los archivados se filtran en SQL y no en memoria: con paginación, filtrar
+  // después de cortar la página devolvería páginas vacías.
+  const condiciones = scoped(
+    schema.contact.organizationId,
+    session.organizationId,
+    includeArchived ? undefined : isNull(schema.contact.archivedAt),
+    search,
+    stageContactIds ? inArray(schema.contact.id, stageContactIds) : undefined,
+    // Contención de jsonb: solo hace falta que la etiqueta esté, no el
+    // arreglo completo. NULL (sin etiquetas) no casa con nada, que es lo
+    // que se espera.
+    tag ? sql`${schema.contact.tags} @> ${JSON.stringify([tag])}::jsonb` : undefined
+  );
+
+  // El total cuenta lo MISMO que la lista (mismos filtros): es lo que hace que
+  // el pie pueda decir «1–100 de 2.847» sin mentir.
+  const [rows, totalRes] = await Promise.all([
+    db
+      .select()
+      .from(schema.contact)
+      .where(condiciones)
+      .orderBy(desc(schema.contact.updatedAt))
+      .limit(limit)
+      .offset(offset),
+    db
+      .select({ n: sql<number>`count(*)::int` })
+      .from(schema.contact)
+      .where(condiciones),
+  ]);
+
+  const contacts = rows.map((c) =>
+    serializeContact(
+      c,
+      stageByContact.get(c.id) ?? null,
+      priorityByContact.get(c.id) ?? null
+    )
+  );
+  return Response.json({
+    contacts,
+    total: totalRes[0]?.n ?? 0,
+    limit,
+    offset,
+  });
+});
+
+const createSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  /**
+   * EXIGE código de país. Un número local crearía un contacto que jamás casaría
+   * con los mensajes entrantes —Meta siempre manda la identidad completa— y el
+   * dueño acabaría con dos fichas de la misma persona. No se asume un país:
+   * diez dígitos son válidos en varios, y asumir mal produce un número
+   * silenciosamente equivocado.
+   */
+  phone: z
+    .string()
+    .trim()
+    .regex(/^\d{7,15}$/, "Teléfono en dígitos, con código de país (ej. 5215512345678)"),
+  notes: z.string().max(4000).optional(),
+  source: z.enum(["anuncio", "organico", "referido", "conocido", "otro"]).optional(),
+  /** Etapa inicial del lead; si no viene, la primera abierta del tablero. */
+  stageId: z.string().min(1).optional(),
+});
+
+export const POST = conSesion(async (session, req: Request) => {
+  const body = await parseBody(req, createSchema);
+  if (!body.ok) return body.response;
+
+  const db = getDb();
+  // 003: la identidad WhatsApp se deriva del teléfono normalizado.
+  const phone = normalizeMx(body.data.phone);
+  const inserted = await db
+    .insert(schema.contact)
+    .values({
+      id: newId("contact"),
+      organizationId: session.organizationId,
+      name: body.data.name,
+      phone,
+      waIdentity: phone,
+      notes: body.data.notes ?? null,
+      source: body.data.source ?? null,
+    })
+    // El canal entra en el target porque entra en el índice único desde 014
+    // (`contact_org_channel_identity_uq`). Postgres exige que el ON CONFLICT
+    // nombre EXACTAMENTE las columnas de un índice existente: sin `channel`,
+    // el alta manual falla con "no unique or exclusion constraint matching".
+    .onConflictDoNothing({
+      target: [
+        schema.contact.organizationId,
+        schema.contact.channel,
+        schema.contact.waIdentity,
+      ],
+    })
+    .returning();
+  if (!inserted[0]) {
+    return apiError(409, "duplicate", "Ya existe un contacto con ese teléfono");
+  }
+
+  // Y su lead: un contacto sin lead es invisible en el Pipeline, que es la
+  // pantalla donde se trabaja el embudo. Dar de alta a alguien y no verlo ahí
+  // es la mitad de la función.
+  const lead = await createLeadForContact({
+    organizationId: session.organizationId,
+    contactId: inserted[0].id,
+    stageId: body.data.stageId,
+    source: "dueno",
+    actorUserId: session.userId,
+  });
+  if (!lead) {
+    return apiError(
+      422,
+      "no_stage",
+      "El tablero no tiene etapas abiertas donde colocar al prospecto"
+    );
+  }
+
+  return Response.json(
+    { contact: serializeContact(inserted[0]), lead: { id: lead.id } },
+    { status: 201 }
+  );
+});

@@ -5,6 +5,10 @@ import { isWindowOpen, replyWindow, windowRemainingMs } from "@/server/inbox/win
 import { capabilitiesFor, windowMsFor } from "@/server/channels/capabilities";
 import { ventanaGratuita } from "@/lib/ventana-gratuita";
 import type { ConversationDto } from "@/lib/types";
+import { businessTimezone } from "@/server/analytics/period";
+import { finDePausa, type DuracionPausa } from "@/server/inbox/reactivacion";
+import { aFecha, esperaConVentana, esperaDesdeSql } from "@/server/inbox/esperando";
+import type { EsperaDto } from "@/lib/esperando";
 
 /** Lo que devuelve `min(created_at)`: el driver puede dar Date o texto. */
 function aFecha(v: string | Date | null): Date | null {
@@ -49,7 +53,9 @@ function aAnuncioDeLista(
 
 export async function listConversations(
   organizationId: string,
-  since?: Date
+  since?: Date,
+  /** 077 — La hora con la que se decide quién espera a una persona. */
+  ahora: Date = new Date()
 ): Promise<ConversationDto[]> {
   const db = getDb();
   // 064 — `organization_id` primero: es la primera columna de
@@ -93,6 +99,9 @@ export async function listConversations(
       anuncio: anuncioDeLista,
       primerEntrante: primerEntranteSql,
       primerSaliente: primerSalienteSql,
+      // 077: desde cuándo espera a una persona. Las subconsultas solo corren
+      // para las que pueden estar esperando: las demás cortan en el `case`.
+      esperaDesde: esperaDesdeSql({ ahora }),
     })
     .from(schema.conversation)
     .innerJoin(
@@ -117,7 +126,8 @@ export async function listConversations(
       r.preview,
       r.stageName,
       aAnuncioDeLista(r.anuncio),
-      { primerEntrante: r.primerEntrante, primerSaliente: r.primerSaliente }
+      { primerEntrante: r.primerEntrante, primerSaliente: r.primerSaliente },
+      esperaConVentana(r.conversation, aFecha(r.esperaDesde), { ahora })
     )
   );
 }
@@ -182,7 +192,13 @@ export function serializeConversation(
   stageName: string | null = null,
   anuncio: ConversationDto["anuncio"] = null,
   /** 067 — Primer mensaje del cliente y primera respuesta, para el costo. */
-  mensajes: { primerEntrante: string | null; primerSaliente: string | null } | null = null
+  mensajes: { primerEntrante: string | null; primerSaliente: string | null } | null = null,
+  /**
+   * 077 — Solo la lista lo calcula (`listConversations`). Quien serializa una
+   * sola conversación (el PATCH) lo deja en null: la Bandeja relee la lista
+   * con el evento que publica.
+   */
+  espera: EsperaDto | null = null
 ): ConversationDto {
   const caps = capabilitiesFor(c.channel);
   // 067 — Ventana gratuita: solo tiene sentido en una conversación que nació de
@@ -218,6 +234,7 @@ export function serializeConversation(
         : null,
     aiEnabled: c.aiEnabled,
     handoffAt: c.handoffAt?.toISOString() ?? null,
+    aiPausedUntil: c.aiPausedUntil?.toISOString() ?? null,
     handoffReason: c.handoffReason,
     lastInboundAt: c.lastInboundAt?.toISOString() ?? null,
     lastMessageAt: c.lastMessageAt?.toISOString() ?? null,
@@ -239,6 +256,7 @@ export function serializeConversation(
       quoteReply: caps.quoteReplies,
     },
     preview,
+    espera,
     anuncio,
   };
 }
@@ -246,15 +264,30 @@ export function serializeConversation(
 export async function updateConversation(
   organizationId: string,
   conversationId: string,
-  patch: { aiEnabled?: boolean; reactivate?: boolean; markRead?: boolean }
+  patch: {
+    aiEnabled?: boolean;
+    reactivate?: boolean;
+    markRead?: boolean;
+    /** 076 — Cuánto dura la pausa al apagar la IA. Sin él, indefinida. */
+    pauseFor?: DuracionPausa;
+  }
 ) {
   const db = getDb();
   const set: Record<string, unknown> = { updatedAt: new Date() };
-  if (patch.aiEnabled !== undefined) set.aiEnabled = patch.aiEnabled;
+  if (patch.aiEnabled !== undefined) {
+    set.aiEnabled = patch.aiEnabled;
+    // «Hasta mañana» es en la zona del negocio: la de su agenda.
+    set.aiPausedUntil = patch.aiEnabled
+      ? null
+      : patch.pauseFor && patch.pauseFor !== "indefinida"
+        ? finDePausa(patch.pauseFor, await businessTimezone(organizationId))
+        : null;
+  }
   if (patch.reactivate) {
     set.handoffAt = null;
     set.handoffReason = null;
     set.aiEnabled = patch.aiEnabled ?? true;
+    set.aiPausedUntil = null;
   }
   if (patch.markRead) set.unreadCount = 0;
 

@@ -207,6 +207,13 @@ export async function GET(req: Request, ctx: Params) {
     });
   }
 
+  // 074 — GET me?fields=id,username → la cuenta de Instagram del token, como
+  // `graph.instagram.com` (con IG_GRAPH_BASE_URL apuntando aquí). El IG_ID va
+  // en el propio token de prueba: `token-ig-<IG_ID>`.
+  if (path.length === 1 && path[0] === "me" && token.startsWith("token-ig-")) {
+    return Response.json({ id: token.slice("token-ig-".length), username: "negocio.ig" });
+  }
+
   // 066 — GET {wabaId}/phone_numbers → los números sembrados de esa WABA.
   if (path.length === 2 && path[1] === "phone_numbers") {
     return Response.json({ data: getWaMockState().wabaNumbers[path[0]!] ?? [] });
@@ -463,6 +470,12 @@ export async function POST(req: Request, ctx: Params) {
   // POST {phoneNumberId}/messages con status:"read" → typing/leído:
   // NO es un mensaje saliente — no contamina el outbox.
   if (path.length === 2 && path[1] === "messages" && body.status === "read") {
+    // 078 — Se anota para que un arnés vea cuándo salió el «escribiendo…».
+    getWaMockState().lecturas.push({
+      messageId: String(body.message_id ?? ""),
+      typing: Boolean((body as { typing_indicator?: unknown }).typing_indicator),
+      at: new Date().toISOString(),
+    });
     return Response.json({ success: true });
   }
 
@@ -487,6 +500,25 @@ export async function POST(req: Request, ctx: Params) {
               "(#131026) Message undeliverable: recipient is not a valid WhatsApp user",
             code: 131026,
             type: "OAuthException",
+          },
+        },
+        { status: 400 }
+      );
+    }
+    /**
+     * 068 — Meta a veces rechaza con 131009 una respuesta que cita. El mock lo
+     * reproduce cuando el mensaje citado trae «rechaza-cita» en su wamid, que
+     * el self-test controla al inyectar el entrante.
+     */
+    const citado = (body.context as { message_id?: string } | undefined)?.message_id;
+    if (citado?.includes("rechaza-cita")) {
+      return Response.json(
+        {
+          error: {
+            message: "(#131009) Parameter value is not valid",
+            type: "OAuthException",
+            code: 131009,
+            fbtrace_id: "mock",
           },
         },
         { status: 400 }
