@@ -236,8 +236,22 @@
     {
       "idx": 33,
       "version": "7",
-      "when": 1796688000000,
-      "tag": "0033_etiquetas_del_contacto",
+      "when": 1796788203987,
+      "tag": "0033_meta_app_settings",
+      "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "7",
+      "when": 1796930843003,
+      "tag": "0034_whatsapp_coexistence",
+      "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "7",
+      "when": 1796930844003,
+      "tag": "0035_etiquetas_del_contacto",
       "breakpoints": true
     }
   ]
